@@ -1,0 +1,1 @@
+inbound and ip and udp and ip.SrcAddr >= 35.217.0.0 and ip.SrcAddr <= 35.217.255.255 and udp.SrcPort >= 50000 and udp.SrcPort <= 50100
