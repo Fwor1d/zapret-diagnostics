@@ -36,16 +36,16 @@ def parse_stun(data, transaction):
     return "stun_success", None
 
 
-def probe(target, protocol, interface, timeout, local_port=0):
+def probe(target, protocol, interface, timeout, local_port=0, padding=0):
     host, port = target
     record = {"time": dt.datetime.now().astimezone().isoformat(timespec="milliseconds"),
-              "target": f"{host}:{port}", "protocol": protocol, "interface": interface}
+              "target": f"{host}:{port}", "protocol": protocol, "interface": interface, "padding": padding}
     transaction = secrets.token_bytes(12)
     if protocol == "stun":
         request = struct.pack("!HHI", 1, 0, 0x2112A442) + transaction
     else:
         # SSRC 0 is a liveness probe, and may be ignored without a real voice session.
-        request = struct.pack("!HHI", 1, 70, 0) + bytes(66)
+        request = struct.pack("!HHI", 1, 70, 0) + bytes(66 + padding)
     started = time.perf_counter()
     mapped = None
     try:
@@ -84,12 +84,15 @@ def main():
     parser.add_argument("--interface", action="append", type=int, help="IPv4 interface index, or 0 for OS routing")
     parser.add_argument("--attempts", type=int, choices=range(1, 6), default=1)
     parser.add_argument("--local-port", type=int, default=0, help="Use a specific local UDP port for a single probe")
+    parser.add_argument("--padding", type=int, default=0, help="Append up to 32 bytes to a Discord discovery probe")
     parser.add_argument("--timeout", type=float, default=2.5)
     args = parser.parse_args()
     if not 0.5 <= args.timeout <= 10 or any(i < 0 for i in args.interface or []):
         parser.error("Timeout must be 0.5–10 seconds and interface indices must be nonnegative")
     interfaces = args.interface or [0]
     protocols = ("stun", "discord") if args.protocol == "both" else (args.protocol,)
+    if not 0 <= args.padding <= 32 or (args.padding and args.protocol != "discord"):
+        parser.error("Padding is supported only for Discord probes and must be 0–32 bytes")
     if not 0 <= args.local_port <= 65535 or (args.local_port and (len(args.target) * len(interfaces) * len(protocols) * args.attempts != 1)):
         parser.error("A fixed local port can only be used for one probe")
     mapped_addresses = {}
@@ -97,7 +100,7 @@ def main():
         for interface in interfaces:
             for protocol in protocols:
                 for _ in range(args.attempts):
-                    record, mapped = probe(target, protocol, interface, args.timeout, args.local_port)
+                    record, mapped = probe(target, protocol, interface, args.timeout, args.local_port, args.padding)
                     if mapped:
                         # Compare routes without retaining the externally observed address.
                         record["mapped_address_group"] = mapped_addresses.setdefault(mapped, len(mapped_addresses) + 1)

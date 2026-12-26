@@ -39,7 +39,6 @@ function Get-VoiceProfiles {
         'Fragment all initial packets' = '--dpi-desync=fake,ipfrag2 --dpi-desync-fake-discord="%BIN%quic_initial_www_google_com.bin" --dpi-desync-fake-stun="%BIN%quic_initial_www_google_com.bin" --dpi-desync-autottl=2 --dpi-desync-repeats=1 --dpi-desync-any-protocol=1 --dpi-desync-ipfrag-pos-udp=16 --dpi-desync-cutoff=n16'
         'Small fake' = '--filter-l7=discord,stun --dpi-desync=fake --dpi-desync-fake-discord=0x00 --dpi-desync-fake-stun=0x00 --dpi-desync-repeats=3'
         'Invalid checksum fake' = '--filter-l7=discord,stun --dpi-desync=fake --dpi-desync-fooling=badsum --dpi-desync-repeats=3'
-        'UDP length variation' = '--filter-l7=discord,stun --dpi-desync=fake,udplen --dpi-desync-udplen-increment=2 --dpi-desync-udplen-pattern=0x0000 --dpi-desync-repeats=2 --dpi-desync-cutoff=n8'
     }
     foreach ($name in $extra.Keys) { if (-not $catalog.Contains($extra[$name])) { $catalog[$extra[$name]] = $name } }
     [pscustomobject]@{ Name = 'Baseline'; Options = '' }

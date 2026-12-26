@@ -143,6 +143,7 @@ def main():
             else:
                 continue
             udp_length = struct.unpack_from("!H", header, udp_offset + 4)[0]
+            fragmented = bool(struct.unpack_from("!H", header, 6)[0] & 0x2000)
             payload_offset = udp_offset + 8
             payload_header = header[payload_offset:payload_offset + 8]
             packet_type = "other"
@@ -160,7 +161,9 @@ def main():
                                               "in_bytes": 0, "out_bytes": 0,
                                               "in_max_gap_ms": 0, "out_max_gap_ms": 0,
                                               "in_types": {}, "out_types": {},
-                                              "in_ttl": set(), "out_ttl": set()})
+                                              "in_ttl": set(), "out_ttl": set(),
+                                              "in_udp_lengths": {}, "out_udp_lengths": {},
+                                              "in_fragmented_packets": 0, "out_fragmented_packets": 0})
                 previous = flow[f"{direction}_last"]
                 if previous is not None:
                     flow[f"{direction}_max_gap_ms"] = max(flow[f"{direction}_max_gap_ms"],
@@ -171,6 +174,12 @@ def main():
                 types = flow[f"{direction}_types"]
                 types[packet_type] = types.get(packet_type, 0) + 1
                 flow[f"{direction}_ttl"].add(header[8])
+                lengths = flow[f"{direction}_udp_lengths"]
+                length_key = str(max(0, udp_length - 8))
+                if length_key not in lengths and len(lengths) >= 32:
+                    length_key = "other"
+                lengths[length_key] = lengths.get(length_key, 0) + 1
+                flow[f"{direction}_fragmented_packets"] += int(fragmented)
                 flow["last"] = now
 
     write_status(f"running: passive receive-only UDP metadata, 1-second intervals, stage={args.stage}")
@@ -206,8 +215,12 @@ def main():
                             record[f"{direction}_idle_ms"] = round((now - last_packet) * 1000) if last_packet else None
                             record[f"{direction}_types"] = flow[f"{direction}_types"]
                             record[f"{direction}_ttl"] = sorted(flow[f"{direction}_ttl"])
+                            record[f"{direction}_udp_lengths"] = flow[f"{direction}_udp_lengths"]
+                            record[f"{direction}_fragmented_packets"] = flow[f"{direction}_fragmented_packets"]
                             flow[f"{direction}_types"] = {}
                             flow[f"{direction}_ttl"] = set()
+                            flow[f"{direction}_udp_lengths"] = {}
+                            flow[f"{direction}_fragmented_packets"] = 0
                         records.append(record)
                 file.write(json.dumps({"time": timestamp(), "flows": records}, separators=(",", ":")) + "\n")
     finally:
