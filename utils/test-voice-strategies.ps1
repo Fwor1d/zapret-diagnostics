@@ -4,12 +4,17 @@ param(
     [ValidateRange(1, 5)][int]$Attempts = 2,
     [ValidateRange(1, 10)][double]$Timeout = 2,
     [int]$InterfaceIndex,
-    [string]$PythonExe
+    [string]$PythonExe,
+    [string]$EngineRoot
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$bin = Join-Path $root 'bin'
+if (-not $EngineRoot) { $EngineRoot = $root }
+$EngineRoot = (Resolve-Path -LiteralPath $EngineRoot).Path
+$bin = Join-Path $EngineRoot 'bin'
+$engine2 = Test-Path -LiteralPath (Join-Path $bin 'winws2.exe') -PathType Leaf
+$exeName = if ($engine2) { 'winws2.exe' } else { 'winws.exe' }
 $probeScript = Join-Path $PSScriptRoot 'monitor-probe-udp.py'
 
 $endpoints = @(foreach ($value in $Target) {
@@ -23,7 +28,21 @@ $endpoints = @(foreach ($value in $Target) {
 
 function Get-VoiceProfiles {
     $catalog = [ordered]@{}
-    foreach ($file in (Get-ChildItem -LiteralPath $root -Filter '*.bat' | Sort-Object Name)) {
+    foreach ($file in (Get-ChildItem -LiteralPath $EngineRoot -Filter '*.bat' | Sort-Object Name)) {
+        if ($engine2) {
+            $lines = Get-Content -LiteralPath $file.FullName
+            for ($index = 0; $index -lt $lines.Count; $index++) {
+                if ($lines[$index] -notmatch '^\s*--filter-udp=.*(?:19294|50000)') { continue }
+                $options = @(
+                    for ($next = $index + 1; $next -lt $lines.Count; $next++) {
+                        if ($lines[$next] -match '^\s*--new') { break }
+                        $lines[$next] -replace '\s*\^\s*$', ''
+                    }
+                ) -join ' '
+                if ($options -match '--payload=discord_ip_discovery' -and -not $catalog.Contains($options)) { $catalog[$options] = $file.BaseName }
+            }
+            continue
+        }
         foreach ($line in (Get-Content -LiteralPath $file.FullName)) {
             if ($line -notmatch '^\s*--filter-udp=.*--filter-l7=discord,stun') { continue }
             $options = [regex]::Match($line, '--filter-l7=.*?(?=\s+--new|\s*\^?$)').Value.Trim()
@@ -40,7 +59,7 @@ function Get-VoiceProfiles {
         'Small fake' = '--filter-l7=discord,stun --dpi-desync=fake --dpi-desync-fake-discord=0x00 --dpi-desync-fake-stun=0x00 --dpi-desync-repeats=3'
         'Invalid checksum fake' = '--filter-l7=discord,stun --dpi-desync=fake --dpi-desync-fooling=badsum --dpi-desync-repeats=3'
     }
-    foreach ($name in $extra.Keys) { if (-not $catalog.Contains($extra[$name])) { $catalog[$extra[$name]] = $name } }
+    if (-not $engine2) { foreach ($name in $extra.Keys) { if (-not $catalog.Contains($extra[$name])) { $catalog[$extra[$name]] = $name } } }
     [pscustomobject]@{ Name = 'Baseline'; Options = '' }
     foreach ($options in $catalog.Keys) { [pscustomobject]@{ Name = $catalog[$options]; Options = $options } }
 }
@@ -56,20 +75,21 @@ if (-not $InterfaceIndex) { $InterfaceIndex = & (Join-Path $PSScriptRoot 'resolv
 if ($InterfaceIndex -le 0) { throw 'No physical IPv4 interface found.' }
 
 if (-not $Run) {
-    Write-Host "Plan: $($profiles.Count) unique strategies, $($endpoints.Count) targets, $Attempts attempts each, interface $InterfaceIndex"
+    Write-Host "Plan: $exeName, $($profiles.Count) unique strategies, $($endpoints.Count) targets, $Attempts attempts each, interface $InterfaceIndex"
     $profiles | Format-Table Name,Options -Wrap
     return
 }
 
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Running winws strategy tests requires an elevated PowerShell window.' }
-if (Get-Process -Name winws -ErrorAction SilentlyContinue) { throw 'Stop the active winws instance first so the test filters do not overlap.' }
+if (Get-Process -Name winws,winws2 -ErrorAction SilentlyContinue) { throw 'Stop the active winws instance first so the test filters do not overlap.' }
+if (-not (Test-Path -LiteralPath (Join-Path $bin $exeName) -PathType Leaf)) { throw "Missing executable: $bin\$exeName" }
 if (-not $PythonExe) {
     $pythonCommand = Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1
     $PythonExe = $pythonCommand.Source
 }
 
-$runDirectory = Join-Path $PSScriptRoot ('monitor\strategy-checks\' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+$runDirectory = Join-Path $PSScriptRoot ('monitor\strategy-checks\' + $exeName.Replace('.exe', '') + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
 New-Item -ItemType Directory -Path $runDirectory -Force | Out-Null
 $resultFile = Join-Path $runDirectory 'results.jsonl'
 $profiles | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $runDirectory 'profiles.json') -Encoding UTF8
@@ -81,7 +101,7 @@ $profileNumber = 0
 foreach ($profile in $profiles) {
     $profileNumber++
     if (Test-Path -LiteralPath (Join-Path $runDirectory 'stop.flag')) { break }
-    if (Get-Process -Name winws -ErrorAction SilentlyContinue) { throw 'Another winws instance appeared during testing.' }
+    if (Get-Process -Name winws,winws2 -ErrorAction SilentlyContinue) { throw 'Another winws instance appeared during testing.' }
     $probes = @(
         foreach ($endpoint in $endpoints) {
             for ($attempt = 0; $attempt -lt $Attempts; $attempt++) {
@@ -99,9 +119,13 @@ foreach ($profile in $profiles) {
             [IO.File]::WriteAllText($filterPath, (New-RawFilter $probes $InterfaceIndex), [Text.Encoding]::ASCII)
             $ports = @($endpoints.Port | Sort-Object -Unique) -join ','
             $options = $profile.Options.Replace('%BIN%', $bin + '\')
-            $arguments = '"--wf-raw=@' + $filterPath + '" --filter-udp=' + $ports + ' ' + $options
+            $initialization = if ($engine2) {
+                $lua = Join-Path $EngineRoot 'lua'
+                @('blobs.lua', 'zapret-lib.lua', 'zapret-antidpi.lua') | ForEach-Object { '"--lua-init=@' + (Join-Path $lua $_) + '"' }
+            }
+            $arguments = '"--wf-raw=@' + $filterPath + '" ' + ($initialization -join ' ') + ' --filter-udp=' + $ports + ' ' + $options
             [IO.File]::WriteAllText((Join-Path $runDirectory "$prefix.args.txt"), $arguments)
-            $process = Start-Process -FilePath (Join-Path $bin 'winws.exe') -ArgumentList $arguments -WorkingDirectory $bin -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $runDirectory "$prefix.stdout.log") -RedirectStandardError (Join-Path $runDirectory "$prefix.stderr.log")
+            $process = Start-Process -FilePath (Join-Path $bin $exeName) -ArgumentList $arguments -WorkingDirectory $bin -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $runDirectory "$prefix.stdout.log") -RedirectStandardError (Join-Path $runDirectory "$prefix.stderr.log")
             $startupDeadline = (Get-Date).AddSeconds(8)
             do {
                 Start-Sleep -Milliseconds 500

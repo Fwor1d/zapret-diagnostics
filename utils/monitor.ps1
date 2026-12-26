@@ -118,7 +118,7 @@ foreach ($name in @($config.strategy_files | Where-Object { $_ })) {
     $strategy = Join-Path $root $name
     if (Test-Path -LiteralPath $strategy -PathType Leaf) { Copy-Item -LiteralPath $strategy -Destination $run }
 }
-foreach ($process in @(Get-Process -Name 'winws' -ErrorAction SilentlyContinue)) {
+foreach ($process in @(Get-Process -Name 'winws','winws2' -ErrorAction SilentlyContinue)) {
     if ($process.MainWindowTitle -match '^zapret: (?<name>[^\\/:]+)$') {
         $activeBat = Join-Path $root ($Matches.name + '.bat')
         if (Test-Path -LiteralPath $activeBat -PathType Leaf) { Copy-Item -LiteralPath $activeBat -Destination $run }
@@ -129,7 +129,7 @@ foreach ($name in $settings) {
     $path = Join-Path $root $name
     if (Test-Path -LiteralPath $path -PathType Leaf) { Copy-Item -LiteralPath $path -Destination $run }
 }
-$binaryPaths = @('bin\apex_stun.bin', 'bin\winws.exe') | ForEach-Object { Join-Path $root $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+$binaryPaths = @('bin\apex_stun.bin', 'bin\winws.exe', 'bin\winws2.exe') | ForEach-Object { Join-Path $root $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
 $hashes = @(foreach ($path in $binaryPaths) {
     $sha = [Security.Cryptography.SHA256]::Create()
     $stream = [IO.File]::OpenRead($path)
@@ -153,7 +153,7 @@ try {
     while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath (Join-Path $run 'stop.flag'))) {
         $started = Get-Date
         try {
-            $zapret = @(Get-Process -Name 'winws' -ErrorAction SilentlyContinue)
+            $zapret = @(Get-Process -Name 'winws','winws2' -ErrorAction SilentlyContinue)
             $services = [ordered]@{}
             $trackedPids = @(
                 foreach ($service in $config.services) {
