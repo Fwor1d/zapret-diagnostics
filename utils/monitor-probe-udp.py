@@ -93,15 +93,59 @@ def probe(target, protocol, interface, timeout, local_port=0, padding=0, observe
     return record, mapped
 
 
+def persistent_discord_probe(target, interface, timeout, attempts, interval, local_port=0):
+    """Repeat discovery on one UDP tuple to test a strategy's flow cutoff."""
+    host, port = target
+    address = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)[0][4][0]
+    request = struct.pack("!HHI", 1, 70, 0) + bytes(66)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        if interface:
+            sock.setsockopt(socket.IPPROTO_IP, 31, struct.pack("!I", interface))
+        if local_port:
+            sock.bind(("0.0.0.0", local_port))
+        sock.connect((address, port))
+        local_ip, local_port = sock.getsockname()
+        for attempt in range(1, attempts + 1):
+            started = time.perf_counter()
+            record = {"time": dt.datetime.now().astimezone().isoformat(timespec="milliseconds"),
+                      "target": f"{host}:{port}", "remote_ip": address, "interface": interface,
+                      "protocol": "discord", "local_ip": local_ip, "local_port": local_port,
+                      "attempt": attempt, "status": "timeout", "extra_response_lengths": {}}
+            try:
+                sock.send(request)
+                for _ in range(128):
+                    remaining = timeout - (time.perf_counter() - started)
+                    if remaining <= 0:
+                        break
+                    sock.settimeout(remaining)
+                    data = sock.recv(2048)
+                    if len(data) >= 8 and struct.unpack_from("!HHI", data) == (2, 70, 0):
+                        record["status"] = "discovery_response"
+                        break
+                    key = str(len(data))
+                    record["extra_response_lengths"][key] = record["extra_response_lengths"].get(key, 0) + 1
+            except TimeoutError:
+                pass
+            except OSError as error:
+                record["status"] = "socket_error"
+                record["error"] = str(error)
+            record["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 1)
+            yield record
+            if attempt < attempts:
+                time.sleep(max(0, interval - (time.perf_counter() - started)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", action="append", type=parse_target, required=True)
     parser.add_argument("--protocol", choices=("stun", "discord", "both"), default="stun")
     parser.add_argument("--interface", action="append", type=int, help="IPv4 interface index, or 0 for OS routing")
-    parser.add_argument("--attempts", type=int, choices=range(1, 6), default=1)
+    parser.add_argument("--attempts", type=int, default=1)
     parser.add_argument("--local-port", type=int, default=0, help="Use a specific local UDP port for a single probe")
     parser.add_argument("--padding", type=int, default=0, help="Append up to 32 bytes to a Discord discovery probe")
     parser.add_argument("--observe", type=float, default=0, help="Observe additional UDP responses for up to 5 seconds")
+    parser.add_argument("--same-socket", action="store_true", help="Repeat Discord discovery on one UDP connection")
+    parser.add_argument("--interval", type=float, default=5, help="Seconds between same-socket probes")
     parser.add_argument("--timeout", type=float, default=2.5)
     args = parser.parse_args()
     if not 0.5 <= args.timeout <= 10 or any(i < 0 for i in args.interface or []):
@@ -112,8 +156,16 @@ def main():
         parser.error("Padding is supported only for Discord probes and must be 0–32 bytes")
     if not 0 <= args.observe <= 5:
         parser.error("Additional response observation must be 0–5 seconds")
-    if not 0 <= args.local_port <= 65535 or (args.local_port and (len(args.target) * len(interfaces) * len(protocols) * args.attempts != 1)):
+    if not 1 <= args.attempts <= (30 if args.same_socket else 5):
+        parser.error("Use 1–5 attempts, or up to 30 for --same-socket")
+    if not 0 <= args.local_port <= 65535 or (args.local_port and not args.same_socket and (len(args.target) * len(interfaces) * len(protocols) * args.attempts != 1)):
         parser.error("A fixed local port can only be used for one probe")
+    if args.same_socket:
+        if len(args.target) != 1 or len(interfaces) != 1 or args.protocol != "discord" or args.padding or args.observe or not 2 <= args.interval <= 10:
+            parser.error("Same-socket mode requires one Discord target and interface, and an interval of 2–10 seconds")
+        for record in persistent_discord_probe(args.target[0], interfaces[0], args.timeout, args.attempts, args.interval, args.local_port):
+            print(json.dumps(record, ensure_ascii=False), flush=True)
+        return
     mapped_addresses = {}
     for target in args.target:
         for interface in interfaces:
