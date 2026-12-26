@@ -70,6 +70,15 @@ function Test-Configuration {
     }
     $names = @($config.services | ForEach-Object { $_.name })
     if (@($names | Sort-Object -Unique).Count -ne $names.Count -or @($names | Where-Object { -not $_ }).Count) { throw 'Service names must be unique and non-empty.' }
+    foreach ($source in $config.text_logs) {
+        if (-not $source.name -or -not $source.path) { throw 'Text log sources require a name and path.' }
+        if ($source.timestamp_pattern -and 'time' -notin ([regex]::new($source.timestamp_pattern).GetGroupNames())) { throw "Timestamp pattern in $($source.name) requires a named time group." }
+        foreach ($rule in $source.patterns) {
+            if (-not $rule.event -or -not $rule.pattern) { throw "Text log rule in $($source.name) requires an event and pattern." }
+            $groups = [regex]::new($rule.pattern).GetGroupNames()
+            foreach ($field in $rule.fields) { if ($field -notin $groups) { throw "Unknown capture field $field in $($rule.event)." } }
+        }
+    }
     $python = Find-Python
     if ($python) {
         & $python (Join-Path $PSScriptRoot 'monitor-udp.py') --config $ConfigPath --bin-dir (Join-Path $root 'bin') --validate-config
@@ -150,8 +159,9 @@ function Show-Report {
     $since = (Get-Date).AddMinutes(-$Minutes)
     $stats = @{}
     $path = Join-Path $current.run 'udp-before.jsonl'
-    if (-not (Test-Path -LiteralPath $path)) { Write-Host 'UDP flow log is unavailable.'; return }
-    foreach ($line in (Get-Content -LiteralPath $path -Tail (60 * $Minutes + 10))) {
+    $lines = @(if (Test-Path -LiteralPath $path) { Get-Content -LiteralPath $path -Tail (60 * $Minutes + 10) })
+    if (-not (Test-Path -LiteralPath $path)) { Write-Host 'UDP flow log is unavailable.' }
+    foreach ($line in $lines) {
         try { $sample = $line | ConvertFrom-Json } catch { continue }
         if ([DateTimeOffset]::Parse($sample.time).LocalDateTime -lt $since) { continue }
         foreach ($flow in $sample.flows) {
@@ -177,6 +187,16 @@ function Show-Report {
     if (Test-Path -LiteralPath $events) {
         Write-Host 'Recent network events:'
         Get-Content -LiteralPath $events -Tail 15 | ForEach-Object { try { $_ | ConvertFrom-Json | Select-Object time,type } catch {} } | Format-Table -AutoSize
+    }
+    $serviceEvents = Join-Path $current.run 'service-events.jsonl'
+    if (Test-Path -LiteralPath $serviceEvents) {
+        Write-Host 'Recent service log events:'
+        Get-Content -LiteralPath $serviceEvents -Tail 20 | ForEach-Object {
+            try {
+                $event = $_ | ConvertFrom-Json
+                [pscustomobject]@{ source = $event.source; event = $event.event; logTime = $event.logTime; data = $event.data | ConvertTo-Json -Compress }
+            } catch {}
+        } | Format-Table -AutoSize
     }
 }
 

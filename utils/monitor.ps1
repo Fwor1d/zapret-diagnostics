@@ -15,6 +15,7 @@ $run = if ($RunDirectory) { $RunDirectory } else { Join-Path $logRoot (Get-Date 
 New-Item -ItemType Directory -Path $run -Force | Out-Null
 $samples = Join-Path $run 'samples.jsonl'
 $events = Join-Path $run 'events.jsonl'
+$textEvents = Join-Path $run 'service-events.jsonl'
 $status = Join-Path $logRoot 'current.json'
 $deadline = (Get-Date).AddHours($Hours)
 $utf8 = New-Object System.Text.UTF8Encoding($false)
@@ -25,6 +26,56 @@ function Write-JsonLine($Path, $Record) {
 
 function Write-Event($Type, $Detail) {
     Write-JsonLine $events @{ time = (Get-Date).ToString('o'); type = $Type; detail = $Detail }
+}
+
+function Initialize-LogReaders {
+    foreach ($source in $config.text_logs) {
+        $path = [Environment]::ExpandEnvironmentVariables($source.path)
+        $item = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+        $rules = @(foreach ($rule in $source.patterns) {
+            @{ event = $rule.event; regex = [regex]::new($rule.pattern); fields = @($rule.fields | Where-Object { $_ }); alert = [bool]$rule.alert }
+        })
+        @{ name = $source.name; path = $path; offset = if ($item) { [long]$item.Length } else { 0L }; creation = if ($item) { $item.CreationTimeUtc.Ticks } else { 0L }; rules = $rules; timestamp = if ($source.timestamp_pattern) { [regex]::new($source.timestamp_pattern) } else { $null } }
+    }
+}
+
+function Read-LogEvents($readers) {
+    foreach ($reader in $readers) {
+        $stream = $null
+        try {
+            $item = Get-Item -LiteralPath $reader.path -ErrorAction SilentlyContinue
+            if (-not $item) { continue }
+            if ($item.CreationTimeUtc.Ticks -ne $reader.creation -or $item.Length -lt $reader.offset) {
+                $reader.offset = 0L
+                $reader.creation = $item.CreationTimeUtc.Ticks
+            }
+            if ($item.Length -le $reader.offset) { continue }
+            $stream = [IO.File]::Open($reader.path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+            [void]$stream.Seek($reader.offset, [IO.SeekOrigin]::Begin)
+            $buffer = New-Object byte[] ([int][Math]::Min(1048576L, [Math]::Max(0L, $stream.Length - $reader.offset)))
+            $count = $stream.Read($buffer, 0, $buffer.Length)
+            $lastNewline = $count - 1
+            while ($lastNewline -ge 0 -and $buffer[$lastNewline] -ne 10) { $lastNewline-- }
+            if ($lastNewline -lt 0) {
+                # A very long incomplete line must not stall future reads forever.
+                if ($count -eq 1048576) { $reader.offset += $count }
+                continue
+            }
+            $reader.offset += $lastNewline + 1
+            $text = [Text.Encoding]::UTF8.GetString($buffer, 0, $lastNewline + 1)
+            foreach ($line in ($text -split '\r?\n')) {
+                foreach ($rule in $reader.rules) {
+                    $match = $rule.regex.Match($line)
+                    if (-not $match.Success) { continue }
+                    $fields = @{}
+                    foreach ($field in $rule.fields) { if ($match.Groups[$field].Success) { $fields[$field] = $match.Groups[$field].Value } }
+                    $eventTime = if ($reader.timestamp) { $reader.timestamp.Match($line).Groups['time'].Value } else { $null }
+                    Write-JsonLine $textEvents @{ time = (Get-Date).ToString('o'); source = $reader.name; event = $rule.event; logTime = $eventTime; data = $fields; alert = $rule.alert }
+                }
+            }
+        } catch { Write-Event 'text_log_error' @{ source = $reader.name; error = $_.Exception.Message } }
+        finally { if ($stream) { $stream.Dispose() } }
+    }
 }
 
 function Get-Probes {
@@ -62,7 +113,7 @@ function Get-AdaptiveStatus($state, $lastSample, $detail) {
     }
 }
 
-foreach ($name in @($config.strategy_files)) {
+foreach ($name in @($config.strategy_files | Where-Object { $_ })) {
     if ([IO.Path]::GetFileName($name) -ne $name) { throw "Invalid strategy filename: $name" }
     $strategy = Join-Path $root $name
     if (Test-Path -LiteralPath $strategy -PathType Leaf) { Copy-Item -LiteralPath $strategy -Destination $run }
@@ -94,6 +145,7 @@ $unresponsiveCounts = @{}
 $nextCounters = Get-Date
 $nextEvents = Get-Date
 $eventCursor = (Get-Date).AddMinutes(-15)
+$logReaders = @(Initialize-LogReaders)
 Write-Event 'monitor_started' "Interval $IntervalSeconds seconds"
 Get-AdaptiveStatus 'running' $null 'Starting'
 
@@ -177,6 +229,8 @@ try {
                 }
                 $eventCursor = $started
             }
+
+            Read-LogEvents $logReaders
 
             Write-JsonLine $samples $sample
             $previous = $sample

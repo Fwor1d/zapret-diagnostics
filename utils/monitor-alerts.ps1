@@ -5,6 +5,7 @@ $alertsFile = Join-Path $RunDirectory 'alerts.jsonl'
 $eventsFile = Join-Path $RunDirectory 'events.jsonl'
 $countersFile = Join-Path $RunDirectory 'packet-counters.log'
 $udpFlowFile = Join-Path $RunDirectory 'udp-before.jsonl'
+$serviceEventsFile = Join-Path $RunDirectory 'service-events.jsonl'
 $monitorFile = Join-Path (Split-Path -Parent $RunDirectory) 'current.json'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $seenEvents = 0
@@ -13,6 +14,8 @@ $lastCounter = $null
 $stallIntervals = 0
 $lastUdpSample = [DateTimeOffset]::MinValue
 $udpStalls = @{}
+$seenServiceEvents = 0
+$lastServiceAlerts = @{}
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -94,6 +97,24 @@ try {
                         }
                     }
                 } catch { }
+            }
+        }
+
+        if (Test-Path -LiteralPath $serviceEventsFile) {
+            $serviceLines = @(Get-Content -LiteralPath $serviceEventsFile -ErrorAction SilentlyContinue)
+            while ($seenServiceEvents -lt $serviceLines.Count) {
+                try {
+                    $event = $serviceLines[$seenServiceEvents] | ConvertFrom-Json
+                    if ($event.alert) {
+                        $key = "$($event.source):$($event.event)"
+                        $eventTime = [DateTimeOffset]::Parse($event.time)
+                        if (-not $lastServiceAlerts.ContainsKey($key) -or ($eventTime - $lastServiceAlerts[$key]).TotalSeconds -ge 30) {
+                            $lastServiceAlerts[$key] = $eventTime
+                            Write-Alert 'service_log_event' "$($event.source): $($event.event)" $event.time
+                        }
+                    }
+                } catch {}
+                $seenServiceEvents++
             }
         }
 

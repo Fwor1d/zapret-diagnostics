@@ -7,6 +7,31 @@
   "udp_filters": [
     {"name": "Discord Finland", "network": "35.217.0.0/16", "ports": ["50000-50100"]}
   ],
+  "text_logs": [
+    {
+      "name": "Discord WebRTC",
+      "path": "%APPDATA%\\discord\\logs\\discord-webrtc_0",
+      "timestamp_pattern": "(?<time>\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d+)",
+      "patterns": [
+        {"event": "udp_ping_sent", "pattern": "Sending ping to (?<endpoint>\\d{1,3}(?:\\.\\d{1,3}){3}:\\d+), seq: (?<seq>\\d+)", "fields": ["endpoint", "seq"]},
+        {"event": "udp_ping_received", "pattern": "Ping received from (?<endpoint>\\d{1,3}(?:\\.\\d{1,3}){3}:\\d+), seq: (?<seq>\\d+), rtt: (?<rtt_ms>\\d+)", "fields": ["endpoint", "seq", "rtt_ms"]},
+        {"event": "udp_ping_timeout", "pattern": "Ping timeout from: (?<endpoint>\\d{1,3}(?:\\.\\d{1,3}){3}:\\d+), seq: (?<seq>\\d+)", "fields": ["endpoint", "seq"], "alert": true},
+        {"event": "udp_reconnect_started", "pattern": "Reconnection started, sending echo"},
+        {"event": "udp_reconnect_result", "pattern": "ReconnectionAttemptFinished: .*?succeeded: (?<succeeded>[01])", "fields": ["succeeded"]},
+        {"event": "media_decrypt_error", "pattern": "Decryption error, dropping packet .*?length: (?<bytes>\\d+)", "fields": ["bytes"]},
+        {"event": "control_heartbeat_ack", "pattern": "\\[RTCControlSocket[^\\]]*\\] Heartbeat ACK received"}
+      ]
+    },
+    {
+      "name": "Discord RTC",
+      "path": "%APPDATA%\\discord\\logs\\renderer_js.log",
+      "timestamp_pattern": "(?<time>\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d+)",
+      "patterns": [
+        {"event": "rtc_connected", "pattern": "RTC connected.*?(?<endpoint>\\d{1,3}(?:\\.\\d{1,3}){3}:\\d+)", "fields": ["endpoint"]},
+        {"event": "rtc_state", "pattern": "RTC connection state: (?<previous>[A-Z_]+) => (?<current>[A-Z_]+)", "fields": ["previous", "current"]}
+      ]
+    }
+  ],
   "windows_event_provider_pattern": "Display|nvlddmkm|amdwddmg|Tcpip|NDIS|WLAN|Kernel-PnP|DNS Client",
   "windows_event_message_pattern": "r5apex|winws|Apex Legends|WinDivert|Amnezia|Discord",
   "strategy_files": ["message.bat", "message-lobby-test.bat"],
