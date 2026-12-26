@@ -11,9 +11,16 @@ echo:
 
 set "BIN=%~dp0bin\"
 set "LISTS=%~dp0lists\"
+set "ZapretInterface="
+for /f "delims=" %%I in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\resolve-physical-interface.ps1"') do set "ZapretInterface=%%I"
+if not defined ZapretInterface (
+    echo No active physical IPv4 interface detected.
+    pause
+    exit /b 1
+)
 cd /d "%BIN%"
 
-start "zapret: %~n0" /min "%BIN%winws.exe" --wf-iface=9 --wf-tcp=80,443,2053,2083,2087,2096,7778,7782,8443,%GameFilterTCP% --wf-udp=443,10000-11000,19294-19344,50000-50100,%GameFilterUDP% ^
+start "zapret: %~n0" /min "%BIN%winws.exe" --wf-iface=%ZapretInterface% --wf-tcp=80,443,2053,2083,2087,2096,7778,7782,8443,%GameFilterTCP% --wf-udp=443,10000-11000,19294-19344,50000-50100,%GameFilterUDP% ^
 --filter-udp=443 --hostlist="%LISTS%list-general.txt" --hostlist="%LISTS%list-general-user.txt" --hostlist-exclude="%LISTS%list-exclude.txt" --hostlist-exclude="%LISTS%list-exclude-user.txt" --ipset-exclude="%LISTS%ipset-exclude.txt" --ipset-exclude="%LISTS%ipset-exclude-user.txt" --dpi-desync=fake --dpi-desync-repeats=11 --dpi-desync-fake-quic="%BIN%quic_initial_www_google_com.bin" --new ^
 --filter-udp=50000-50100 --ipset-ip=35.217.0.0/16 --filter-l7=discord,stun --dpi-desync=fake,ipfrag2 --dpi-desync-fake-discord="%BIN%quic_initial_www_google_com.bin" --dpi-desync-fake-stun="%BIN%quic_initial_www_google_com.bin" --dpi-desync-autottl=2 --dpi-desync-repeats=2 --dpi-desync-ipfrag-pos-udp=16 --dpi-desync-cutoff=n16 --new ^
 --filter-udp=19294-19344,50000-50100 --filter-l7=discord,stun --dpi-desync=fake --dpi-desync-fake-discord="%BIN%ACTIVE_DISCORD_UDP.bin" --dpi-desync-fake-stun="%BIN%ACTIVE_DISCORD_UDP.bin" --dpi-desync-repeats=5 --new ^

@@ -266,6 +266,16 @@ if not defined selectedFile (
     goto menu
 )
 
+if /i "!selectedFile!"=="message-lobby-test.bat" (
+    set "ZapretInterface="
+    for /f "delims=" %%I in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\resolve-physical-interface.ps1"') do set "ZapretInterface=%%I"
+    if not defined ZapretInterface (
+        echo No active physical IPv4 interface detected.
+        pause
+        goto menu
+    )
+)
+
 :: Args that should be followed by value
 set "args_with_value=sni host altorder"
 
