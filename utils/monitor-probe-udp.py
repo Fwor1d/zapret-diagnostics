@@ -36,7 +36,7 @@ def parse_stun(data, transaction):
     return "stun_success", None
 
 
-def probe(target, protocol, interface, timeout, local_port=0, padding=0):
+def probe(target, protocol, interface, timeout, local_port=0, padding=0, observe=0):
     host, port = target
     record = {"time": dt.datetime.now().astimezone().isoformat(timespec="milliseconds"),
               "target": f"{host}:{port}", "protocol": protocol, "interface": interface, "padding": padding}
@@ -68,6 +68,22 @@ def probe(target, protocol, interface, timeout, local_port=0, padding=0):
                 valid = len(response) >= 8 and struct.unpack_from("!HHI", response) == (2, 70, 0)
                 record["status"] = "discovery_response" if valid else "unrecognized_response"
             record["response_bytes"] = len(response)
+            record["reply_ms"] = round((time.perf_counter() - started) * 1000, 1)
+            if observe:
+                extra_lengths = {}
+                deadline = time.perf_counter() + observe
+                for _ in range(128):
+                    remaining = deadline - time.perf_counter()
+                    if remaining <= 0:
+                        break
+                    sock.settimeout(remaining)
+                    try:
+                        extra = sock.recv(2048)
+                    except (TimeoutError, OSError):
+                        break
+                    key = str(len(extra))
+                    extra_lengths[key] = extra_lengths.get(key, 0) + 1
+                record["extra_response_lengths"] = extra_lengths
     except TimeoutError:
         record["status"] = "timeout"
     except OSError as error:
@@ -85,6 +101,7 @@ def main():
     parser.add_argument("--attempts", type=int, choices=range(1, 6), default=1)
     parser.add_argument("--local-port", type=int, default=0, help="Use a specific local UDP port for a single probe")
     parser.add_argument("--padding", type=int, default=0, help="Append up to 32 bytes to a Discord discovery probe")
+    parser.add_argument("--observe", type=float, default=0, help="Observe additional UDP responses for up to 5 seconds")
     parser.add_argument("--timeout", type=float, default=2.5)
     args = parser.parse_args()
     if not 0.5 <= args.timeout <= 10 or any(i < 0 for i in args.interface or []):
@@ -93,6 +110,8 @@ def main():
     protocols = ("stun", "discord") if args.protocol == "both" else (args.protocol,)
     if not 0 <= args.padding <= 32 or (args.padding and args.protocol != "discord"):
         parser.error("Padding is supported only for Discord probes and must be 0–32 bytes")
+    if not 0 <= args.observe <= 5:
+        parser.error("Additional response observation must be 0–5 seconds")
     if not 0 <= args.local_port <= 65535 or (args.local_port and (len(args.target) * len(interfaces) * len(protocols) * args.attempts != 1)):
         parser.error("A fixed local port can only be used for one probe")
     mapped_addresses = {}
@@ -100,7 +119,7 @@ def main():
         for interface in interfaces:
             for protocol in protocols:
                 for _ in range(args.attempts):
-                    record, mapped = probe(target, protocol, interface, args.timeout, args.local_port, args.padding)
+                    record, mapped = probe(target, protocol, interface, args.timeout, args.local_port, args.padding, args.observe)
                     if mapped:
                         # Compare routes without retaining the externally observed address.
                         record["mapped_address_group"] = mapped_addresses.setdefault(mapped, len(mapped_addresses) + 1)
