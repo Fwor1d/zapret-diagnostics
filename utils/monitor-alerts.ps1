@@ -4,27 +4,27 @@ $ErrorActionPreference = 'Stop'
 $alertsFile = Join-Path $RunDirectory 'alerts.jsonl'
 $eventsFile = Join-Path $RunDirectory 'events.jsonl'
 $countersFile = Join-Path $RunDirectory 'packet-counters.log'
-$discordFlowFile = Join-Path $RunDirectory 'discord-flows-before.jsonl'
+$udpFlowFile = Join-Path $RunDirectory 'udp-before.jsonl'
 $monitorFile = Join-Path (Split-Path -Parent $RunDirectory) 'current.json'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $seenEvents = 0
 $lastCounterTime = $null
 $lastCounter = $null
 $stallIntervals = 0
-$lastDiscordSample = [DateTimeOffset]::MinValue
-$discordStalls = @{}
+$lastUdpSample = [DateTimeOffset]::MinValue
+$udpStalls = @{}
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $notification = New-Object System.Windows.Forms.NotifyIcon
 $notification.Icon = [System.Drawing.SystemIcons]::Information
-$notification.Text = 'Диагностика Apex'
+$notification.Text = 'Сетевой монитор'
 $notification.Visible = $true
 
 function Write-Alert($Kind, $Message, $Timestamp) {
     $record = @{ time = $Timestamp; type = $Kind; message = $Message }
     [IO.File]::AppendAllText($alertsFile, ($record | ConvertTo-Json -Compress) + [Environment]::NewLine, $utf8)
-    $notification.ShowBalloonTip(10000, 'Диагностика Apex', $Message, [System.Windows.Forms.ToolTipIcon]::Warning)
+    $notification.ShowBalloonTip(10000, 'Сетевой монитор', $Message, [System.Windows.Forms.ToolTipIcon]::Warning)
 }
 
 try {
@@ -40,7 +40,7 @@ try {
                 $event = $eventLines[$seenEvents] | ConvertFrom-Json
                 switch ($event.type) {
                     'internet_probe_failed' { Write-Alert $event.type 'Оба контрольных адреса перестали отвечать.' $event.time }
-                    'game_window_unresponsive' { Write-Alert $event.type 'Окно Apex перестало отвечать.' $event.time }
+                    'service_window_unresponsive' { Write-Alert $event.type "Окно $($event.detail.service) перестало отвечать." $event.time }
                     'zapret_process_changed' {
                         if (-not $event.detail.Count) { Write-Alert $event.type 'Процесс Zapret остановился.' $event.time }
                     }
@@ -63,7 +63,7 @@ try {
                         $received += [long]$counter.Inbound.Packets
                         $sent += [long]$counter.Outbound.Packets
                     }
-                    if ($lastCounter -and $monitor.detail -eq 'processes_running') {
+                    if ($lastCounter -and $monitor.state -eq 'running') {
                         if ($received -eq $lastCounter.received -and $sent -gt $lastCounter.sent) { $stallIntervals++ } else { $stallIntervals = 0 }
                         if ($stallIntervals -eq 2) {
                             Write-Alert 'filtered_udp_receive_stall' '30 секунд нет входящих UDP-пакетов по фильтру, исходящие пакеты продолжаются.' $time
@@ -75,21 +75,22 @@ try {
             }
         }
 
-        if (Test-Path -LiteralPath $discordFlowFile) {
-            foreach ($line in (Get-Content -LiteralPath $discordFlowFile -Tail 12)) {
+        if (Test-Path -LiteralPath $udpFlowFile) {
+            foreach ($line in (Get-Content -LiteralPath $udpFlowFile -Tail 12)) {
                 try {
                     $sample = $line | ConvertFrom-Json
                     $sampleTime = [DateTimeOffset]::Parse($sample.time)
-                    if ($sampleTime -le $lastDiscordSample) { continue }
-                    $lastDiscordSample = $sampleTime
+                    if ($sampleTime -le $lastUdpSample) { continue }
+                    $lastUdpSample = $sampleTime
                     foreach ($flow in $sample.flows) {
                         $key = "$($flow.local_ip):$($flow.local_port) -> $($flow.remote_ip):$($flow.remote_port)"
                         if ($flow.in_packets -gt 0 -or $flow.out_idle_ms -gt 10000) {
-                            $discordStalls.Remove($key)
+                            $udpStalls.Remove($key)
                         }
-                        if ($flow.out_packets -gt 0 -and $null -ne $flow.in_idle_ms -and $flow.in_idle_ms -ge 5000 -and -not $discordStalls.ContainsKey($key)) {
-                            $discordStalls[$key] = $true
-                            Write-Alert 'discord_udp_receive_stall' "Discord: нет входящих UDP-пакетов более 5 секунд ($($flow.remote_ip):$($flow.remote_port))." $sample.time
+                        if ($flow.out_packets -gt 0 -and $null -ne $flow.in_idle_ms -and $flow.in_idle_ms -ge 5000 -and -not $udpStalls.ContainsKey($key)) {
+                            $udpStalls[$key] = $true
+                            $label = $flow.filters -join ', '
+                            Write-Alert 'udp_receive_stall' "$($label): нет входящих UDP-пакетов более 5 секунд ($($flow.remote_ip):$($flow.remote_port))." $sample.time
                         }
                     }
                 } catch { }

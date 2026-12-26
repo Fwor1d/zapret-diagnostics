@@ -1,7 +1,7 @@
 param([Parameter(Mandatory = $true)][string]$RunDirectory)
 
 $ErrorActionPreference = 'Stop'
-$session = 'ApexNetworkMetadata_' + $PID
+$session = 'ZapretNetworkMetadata_' + $PID
 $trace = Join-Path $RunDirectory 'network-metadata.etl'
 $status = Join-Path $RunDirectory 'trace-status.txt'
 $monitorStatus = Join-Path (Split-Path -Parent $RunDirectory) 'current.json'

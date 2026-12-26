@@ -1,8 +1,17 @@
-param([Parameter(Mandatory = $true)][string]$RunDirectory, [switch]$CountersOnly, [string]$DiscordVoiceIP, [int]$DiscordVoicePort, [ValidateRange(2,60)][int]$CounterIntervalSeconds = 15)
+param(
+    [Parameter(Mandatory = $true)][string]$RunDirectory,
+    [switch]$ExclusivePktmon,
+    [switch]$Headers,
+    [string]$RemoteIP,
+    [ValidateRange(0, 65535)][int]$RemotePort,
+    [ValidateRange(2,60)][int]$CounterIntervalSeconds = 15
+)
 
 $ErrorActionPreference = 'Stop'
+if (-not $ExclusivePktmon) { throw 'Packet Monitor requires exclusive use. Verify that pktmon is idle and its filter list is empty before running with -ExclusivePktmon.' }
+$config = Get-Content -LiteralPath (Join-Path $RunDirectory 'monitor-config.json') -Raw | ConvertFrom-Json
 $pktmon = Join-Path $env:SystemRoot 'System32\pktmon.exe'
-$trace = Join-Path $RunDirectory 'apex-packets.etl'
+$trace = Join-Path $RunDirectory 'packets.etl'
 $status = Join-Path $RunDirectory 'packet-status.txt'
 $monitorStatus = Join-Path (Split-Path -Parent $RunDirectory) 'current.json'
 $deadline = (Get-Date).AddHours(12)
@@ -20,32 +29,42 @@ function Invoke-Pktmon([string[]]$Arguments) {
 $started = $false
 $addedFilters = $false
 try {
-    # The caller verified that Packet Monitor is idle and has no existing filters.
-    Invoke-Pktmon @('filter','add','ApexStrategy54','-t','UDP','-i','54.115.0.0/16') | Out-Null
-    $addedFilters = $true
-    Invoke-Pktmon @('filter','add','ApexStrategy18','-t','UDP','-i','18.88.0.0/18') | Out-Null
-    $remainingFilters = 30
-    if ($DiscordVoiceIP) {
-        $voiceFilter = @('filter','add','DiscordVoice','-t','UDP','-i',$DiscordVoiceIP)
-        if ($DiscordVoicePort -gt 0) { $voiceFilter += @('-p',"$DiscordVoicePort") }
-        Invoke-Pktmon $voiceFilter | Out-Null
+    # pktmon can only clear all filters, so this optional trace needs exclusive use.
+    $networks = @($config.packet_trace.networks | Where-Object { $_ })
+    if ($networks.Count -gt 31) { throw 'At most 31 configured networks are supported.' }
+    $remainingFilters = 32
+    foreach ($network in $networks) {
+        Invoke-Pktmon @('filter','add',"MonitorNetwork$remainingFilters",'-t','UDP','-i',$network) | Out-Null
+        $addedFilters = $true
         $remainingFilters--
-        Write-TraceStatus "Discord voice filter: $DiscordVoiceIP; port: $DiscordVoicePort"
+    }
+    if ($RemoteIP) {
+        $remoteFilter = @('filter','add','MonitorRemote','-t','UDP','-i',$RemoteIP)
+        if ($RemotePort -gt 0) { $remoteFilter += @('-p',"$RemotePort") }
+        Invoke-Pktmon $remoteFilter | Out-Null
+        $addedFilters = $true
+        $remainingFilters--
+        Write-TraceStatus "Remote filter: $RemoteIP; port: $RemotePort"
     }
 
-    $gamePids = @(Get-Process -Name 'r5apex*' -ErrorAction SilentlyContinue | ForEach-Object Id)
+    $processNames = @($config.packet_trace.processes | Where-Object { $_ })
+    $processPids = @(if ($processNames.Count) { Get-Process -Name $processNames -ErrorAction SilentlyContinue | ForEach-Object Id })
     $ports = @(netstat -ano | ForEach-Object {
-        if ($_ -match '^\s*UDP\s+\S+:(\d+)\s+\S+\s+(\d+)\s*$' -and [int]$Matches[2] -in $gamePids) { [int]$Matches[1] }
+        if ($_ -match '^\s*UDP\s+\S+:(\d+)\s+\S+\s+(\d+)\s*$' -and [int]$Matches[2] -in $processPids) { [int]$Matches[1] }
     } | Sort-Object -Unique)
     # PktMon supports 32 total filters. Sample the current sockets across the port list.
     $selected = @()
-    if ($ports.Count -le $remainingFilters) { $selected = $ports } else {
+    if ($remainingFilters -eq 1 -and $ports.Count) { $selected = @($ports[0]) } elseif ($ports.Count -le $remainingFilters) { $selected = $ports } elseif ($remainingFilters -gt 1) {
         for ($i = 0; $i -lt $remainingFilters; $i++) { $selected += $ports[[int][Math]::Floor($i * ($ports.Count - 1) / ($remainingFilters - 1))] }
     }
-    foreach ($port in $selected) { Invoke-Pktmon @('filter','add',"ApexSocket$port",'-t','UDP','-p',"$port") | Out-Null }
-    Write-TraceStatus "Game UDP socket filters: $($selected -join ','); total detected sockets: $($ports.Count)"
+    foreach ($port in $selected) {
+        Invoke-Pktmon @('filter','add',"MonitorSocket$port",'-t','UDP','-p',"$port") | Out-Null
+        $addedFilters = $true
+    }
+    if (-not $addedFilters) { throw 'No filters configured; unfiltered packet capture was not started.' }
+    Write-TraceStatus "Process UDP socket filters: $($selected -join ','); total detected sockets: $($ports.Count)"
 
-    if ($CountersOnly) {
+    if (-not $Headers) {
         Invoke-Pktmon @('start','--capture','--counters-only','--comp','nics') | Out-Null
         Write-TraceStatus 'capture mode: counters only'
     } else {

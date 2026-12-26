@@ -1,12 +1,16 @@
 param(
     [ValidateRange(2, 60)][int]$IntervalSeconds = 5,
     [ValidateRange(1, 48)][int]$Hours = 12,
-    [string]$RunDirectory
+    [string]$RunDirectory,
+    [string]$ConfigPath = (Join-Path $PSScriptRoot 'monitor-config.json')
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$logRoot = Join-Path $PSScriptRoot 'apex-monitor'
+$logRoot = Join-Path $PSScriptRoot 'monitor'
+$config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+$serviceNames = @($config.services | ForEach-Object { $_.name })
+if (@($serviceNames | Sort-Object -Unique).Count -ne $serviceNames.Count -or @($serviceNames | Where-Object { -not $_ }).Count) { throw 'Service names must be unique and non-empty.' }
 $run = if ($RunDirectory) { $RunDirectory } else { Join-Path $logRoot (Get-Date -Format 'yyyyMMdd-HHmmss-fff') }
 New-Item -ItemType Directory -Path $run -Force | Out-Null
 $samples = Join-Path $run 'samples.jsonl'
@@ -24,7 +28,7 @@ function Write-Event($Type, $Detail) {
 }
 
 function Get-Probes {
-    $targets = @('1.1.1.1', '8.8.8.8')
+    $targets = @($config.probe_targets | Where-Object { $_ })
     $probes = @(
         foreach ($target in $targets) {
             $ping = New-Object Net.NetworkInformation.Ping
@@ -58,7 +62,8 @@ function Get-AdaptiveStatus($state, $lastSample, $detail) {
     }
 }
 
-foreach ($name in @('message.bat', 'message-lobby-test.bat')) {
+foreach ($name in @($config.strategy_files)) {
+    if ([IO.Path]::GetFileName($name) -ne $name) { throw "Invalid strategy filename: $name" }
     $strategy = Join-Path $root $name
     if (Test-Path -LiteralPath $strategy -PathType Leaf) { Copy-Item -LiteralPath $strategy -Destination $run }
 }
@@ -74,12 +79,18 @@ foreach ($name in $settings) {
     if (Test-Path -LiteralPath $path -PathType Leaf) { Copy-Item -LiteralPath $path -Destination $run }
 }
 $binaryPaths = @('bin\apex_stun.bin', 'bin\winws.exe') | ForEach-Object { Join-Path $root $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
-Get-FileHash -LiteralPath $binaryPaths | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $run 'hashes.json') -Encoding UTF8
+$hashes = @(foreach ($path in $binaryPaths) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::OpenRead($path)
+    try { @{ Algorithm = 'SHA256'; Hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', ''); Path = $path } }
+    finally { $stream.Dispose(); $sha.Dispose() }
+})
+$hashes | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $run 'hashes.json') -Encoding UTF8
 
 $previous = $null
 $previousRoute = $null
 $offlineCount = 0
-$unresponsiveCount = 0
+$unresponsiveCounts = @{}
 $nextCounters = Get-Date
 $nextEvents = Get-Date
 $eventCursor = (Get-Date).AddMinutes(-15)
@@ -90,12 +101,16 @@ try {
     while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath (Join-Path $run 'stop.flag'))) {
         $started = Get-Date
         try {
-            $game = @(Get-Process -Name 'r5apex*' -ErrorAction SilentlyContinue)
             $zapret = @(Get-Process -Name 'winws' -ErrorAction SilentlyContinue)
-            $discord = @(Get-Process -Name 'Discord' -ErrorAction SilentlyContinue)
-            $gamePids = @($game | ForEach-Object Id)
-            $discordPids = @($discord | ForEach-Object Id)
-            $trackedPids = $gamePids + $discordPids
+            $services = [ordered]@{}
+            $trackedPids = @(
+                foreach ($service in $config.services) {
+                    $names = @($service.processes | Where-Object { $_ })
+                    $processes = @(if ($names.Count) { Get-Process -Name $names -ErrorAction SilentlyContinue | Sort-Object Id -Unique })
+                    $services[$service.name] = @{ processes = @(Get-ProcessSummary $processes); connections = @() }
+                    $processes | ForEach-Object Id
+                }
+            )
             $connections = @(
                 if ($trackedPids.Count) {
                     netstat -ano | ForEach-Object {
@@ -106,7 +121,11 @@ try {
                 }
             )
             $probes = @(Get-Probes)
-            $sample = @{ time = $started.ToString('o'); game = @(Get-ProcessSummary $game); zapret = @(Get-ProcessSummary $zapret); discord = @(Get-ProcessSummary $discord); probes = $probes; connections = @($connections | Where-Object { $_.pid -in $gamePids }); discordConnections = @($connections | Where-Object { $_.pid -in $discordPids }) }
+            foreach ($serviceName in $services.Keys) {
+                $servicePids = @($services[$serviceName].processes | ForEach-Object { $_.pid })
+                $services[$serviceName].connections = @($connections | Where-Object { $_.pid -in $servicePids })
+            }
+            $sample = @{ time = $started.ToString('o'); services = $services; zapret = @(Get-ProcessSummary $zapret); probes = $probes }
 
             if ($started -ge $nextCounters) {
                 $nextCounters = $started.AddSeconds(15)
@@ -121,21 +140,28 @@ try {
                 } catch { Write-Event 'counter_error' $_.Exception.Message }
             }
 
-            $allFailed = @($probes | Where-Object { $_.status -eq 'Success' }).Count -eq 0
+            $allFailed = $probes.Count -gt 0 -and @($probes | Where-Object { $_.status -eq 'Success' }).Count -eq 0
             if ($allFailed) { $offlineCount++ } else {
                 if ($offlineCount -ge 3) { Write-Event 'internet_probe_recovered' $probes }
                 $offlineCount = 0
             }
             if ($offlineCount -eq 3) { Write-Event 'internet_probe_failed' $probes }
 
-            if ($game.Count -and @($sample.game | Where-Object { -not $_.responding }).Count) { $unresponsiveCount++ } else {
-                if ($unresponsiveCount -ge 3) { Write-Event 'game_window_recovered' $sample.game }
-                $unresponsiveCount = 0
+            foreach ($serviceName in $services.Keys) {
+                $processes = $services[$serviceName].processes
+                if (@($processes | Where-Object { -not $_.responding }).Count) {
+                    $unresponsiveCounts[$serviceName] = 1 + [int]$unresponsiveCounts[$serviceName]
+                } else {
+                    if ([int]$unresponsiveCounts[$serviceName] -ge 3) { Write-Event 'service_window_recovered' @{ service = $serviceName; processes = $processes } }
+                    $unresponsiveCounts[$serviceName] = 0
+                }
+                if ($unresponsiveCounts[$serviceName] -eq 3) { Write-Event 'service_window_unresponsive' @{ service = $serviceName; processes = $processes } }
+                if ($previous -and (($previous.services[$serviceName].processes.pid -join ',') -ne ($processes.pid -join ','))) {
+                    Write-Event 'service_process_changed' @{ service = $serviceName; processes = $processes }
+                }
             }
-            if ($unresponsiveCount -eq 3) { Write-Event 'game_window_unresponsive' $sample.game }
 
             if ($previous) {
-                if (($previous.game.pid -join ',') -ne ($sample.game.pid -join ',')) { Write-Event 'game_process_changed' $sample.game }
                 if (($previous.zapret.pid -join ',') -ne ($sample.zapret.pid -join ',')) { Write-Event 'zapret_process_changed' $sample.zapret }
             }
 
@@ -144,7 +170,7 @@ try {
                 foreach ($logName in @('Application', 'System')) {
                     $logEntries = Get-WinEvent -FilterHashtable @{ LogName = $logName; StartTime = $eventCursor; Level = @(1, 2, 3) } -ErrorAction SilentlyContinue
                     foreach ($entry in $logEntries) {
-                        if ($entry.ProviderName -match 'Display|nvlddmkm|amdwddmg|Tcpip|NDIS|WLAN|Kernel-PnP|DNS Client' -or $entry.Message -match 'r5apex|winws|Apex Legends|WinDivert|Amnezia') {
+                        if (($config.windows_event_provider_pattern -and $entry.ProviderName -match $config.windows_event_provider_pattern) -or ($config.windows_event_message_pattern -and $entry.Message -match $config.windows_event_message_pattern)) {
                             Write-Event 'windows_event' @{ time = $entry.TimeCreated.ToString('o'); provider = $entry.ProviderName; id = $entry.Id; message = $entry.Message }
                         }
                     }
@@ -154,7 +180,7 @@ try {
 
             Write-JsonLine $samples $sample
             $previous = $sample
-            $detail = if ($offlineCount -ge 3) { 'internet_probe_failed' } elseif ($unresponsiveCount -ge 3) { 'game_window_unresponsive' } elseif (-not $game.Count) { 'game_not_running' } elseif (-not $zapret.Count) { 'zapret_not_running' } else { 'processes_running' }
+            $detail = if ($offlineCount -ge 3) { 'internet_probe_failed' } elseif (@($unresponsiveCounts.Values | Where-Object { $_ -ge 3 }).Count) { 'service_window_unresponsive' } else { 'monitoring' }
             Get-AdaptiveStatus 'running' $sample.time $detail
         } catch { Write-Event 'sample_error' $_.Exception.Message }
         $elapsed = ((Get-Date) - $started).TotalMilliseconds

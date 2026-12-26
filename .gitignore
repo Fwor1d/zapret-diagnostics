@@ -1,6 +1,8 @@
 /utils/test results
 /utils/game_filter.enabled
 /utils/apex-monitor/
+/utils/monitor/
+/utils/monitor-config.local.json
 /utils/apex-strategy-run/
 /utils/diagnostic-history/
 /utils/__pycache__/

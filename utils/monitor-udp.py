@@ -1,8 +1,9 @@
-"""Passive statistics for Finnish Discord UDP endpoints; no packet payloads are saved."""
+"""Passive statistics for configured IPv4 UDP endpoints; no packet payloads are saved."""
 
 import argparse
 import ctypes
 import datetime as dt
+import ipaddress
 import json
 import socket
 import struct
@@ -15,20 +16,80 @@ def timestamp():
     return dt.datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
+def build_filters(config_path):
+    config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    filters = []
+    for entry in config["udp_filters"]:
+        name = entry["name"]
+        network = ipaddress.IPv4Network(entry["network"], strict=False)
+        ranges = []
+        for item in entry["ports"]:
+            values = str(item).split("-", 1)
+            first, last = int(values[0]), int(values[-1])
+            if not 1 <= first <= last <= 65535:
+                raise ValueError(f"Invalid port or range: {item}")
+            ranges.append((first, last))
+        if not name or not ranges:
+            raise ValueError("Every UDP filter requires a name and at least one port")
+        filters.append((name, network, ranges))
+
+    conditions = []
+    for _, network, ranges in filters:
+        for side in ("Src", "Dst"):
+            port_conditions = " or ".join(
+                f"(udp.{side}Port >= {first} and udp.{side}Port <= {last})"
+                for first, last in ranges
+            )
+            conditions.append(
+                f"(ip.{side}Addr >= {network.network_address} and "
+                f"ip.{side}Addr <= {network.broadcast_address} and ({port_conditions}))"
+            )
+    return filters, ("ip and udp and (" + " or ".join(conditions) + ")") if conditions else None
+
+
+def matching_filters(filters, address, port):
+    ip = ipaddress.IPv4Address(address)
+    return [name for name, network, ranges in filters if ip in network
+            and any(first <= port <= last for first, last in ranges)]
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--run-dir", type=Path, required=True)
-    parser.add_argument("--bin-dir", type=Path, required=True)
+    parser.add_argument("--run-dir", type=Path)
+    parser.add_argument("--bin-dir", type=Path)
+    parser.add_argument("--config", type=Path, default=Path(__file__).with_name("monitor-config.json"))
+    parser.add_argument("--validate-config", action="store_true")
     parser.add_argument("--hours", type=float, default=12)
-    parser.add_argument("--stage", choices=("normal", "before"), default="normal")
+    parser.add_argument("--stage", choices=("after", "before"), default="after")
     args = parser.parse_args()
-    status = args.run_dir / ("discord-flow-before-status.log" if args.stage == "before" else "discord-flow-status.log")
-    output = args.run_dir / ("discord-flows-before.jsonl" if args.stage == "before" else "discord-flows.jsonl")
+    filters, packet_filter = build_filters(args.config)
+    if args.validate_config:
+        if packet_filter and args.bin_dir:
+            dll = ctypes.WinDLL(str(args.bin_dir / "WinDivert.dll"), use_last_error=True)
+            compile_filter = dll.WinDivertHelperCompileFilter
+            compile_filter.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32,
+                                       ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_uint32)]
+            compile_filter.restype = ctypes.c_int
+            error = ctypes.c_char_p()
+            position = ctypes.c_uint32()
+            if not compile_filter(packet_filter.encode("ascii"), 0, None, 0, ctypes.byref(error), ctypes.byref(position)):
+                detail = error.value.decode("ascii", "replace") if error.value else "unknown error"
+                raise ValueError(f"WinDivert filter error at {position.value}: {detail}")
+        print(f"UDP configuration valid: {len(filters)} filter(s)")
+        return
+    if not args.run_dir or not args.bin_dir:
+        parser.error("--run-dir and --bin-dir are required for monitoring")
+    status = args.run_dir / f"udp-{args.stage}-status.log"
+    output = args.run_dir / f"udp-{args.stage}.jsonl"
     monitor = args.run_dir.parent / "current.json"
 
     def write_status(message):
         with status.open("a", encoding="utf-8") as file:
             file.write(f"{timestamp()} {message}\n")
+
+    if not packet_filter:
+        write_status("UDP disabled: no filters configured")
+        return
 
     dll = ctypes.WinDLL(str(args.bin_dir / "WinDivert.dll"), use_last_error=True)
     dll.WinDivertOpen.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int16, ctypes.c_uint64]
@@ -39,13 +100,6 @@ def main():
     dll.WinDivertClose.argtypes = [ctypes.c_void_p]
     dll.WinDivertClose.restype = ctypes.c_int
 
-    packet_filter = (
-        "ip and udp and "
-        "((ip.SrcAddr >= 35.217.0.0 and ip.SrcAddr <= 35.217.255.255 "
-        "and udp.SrcPort >= 50000 and udp.SrcPort <= 50100) or "
-        "(ip.DstAddr >= 35.217.0.0 and ip.DstAddr <= 35.217.255.255 "
-        "and udp.DstPort >= 50000 and udp.DstPort <= 50100))"
-    )
     # SNIFF | RECV_ONLY | NO_INSTALL: copy packets, never inject or install a driver.
     priority = 1000 if args.stage == "before" else -1000
     handle = dll.WinDivertOpen(packet_filter.encode("ascii"), 0, priority, 0x0015)
@@ -76,12 +130,16 @@ def main():
             src = socket.inet_ntoa(header[12:16])
             dst = socket.inet_ntoa(header[16:20])
             src_port, dst_port = struct.unpack_from("!HH", header, udp_offset)
-            if dst.startswith("35.217.") and 50000 <= dst_port <= 50100:
+            destinations = matching_filters(filters, dst, dst_port)
+            sources = matching_filters(filters, src, src_port)
+            if destinations:
                 key = (src, src_port, dst, dst_port)
                 direction = "out"
-            elif src.startswith("35.217.") and 50000 <= src_port <= 50100:
+                labels = destinations
+            elif sources:
                 key = (dst, dst_port, src, src_port)
                 direction = "in"
+                labels = sources
             else:
                 continue
             udp_length = struct.unpack_from("!H", header, udp_offset + 4)[0]
@@ -97,7 +155,7 @@ def main():
                     packet_type = "rtp_or_rtcp"
             now = time.monotonic()
             with lock:
-                flow = flows.setdefault(key, {"last": now, "in_last": None, "out_last": None,
+                flow = flows.setdefault(key, {"filters": labels, "last": now, "in_last": None, "out_last": None,
                                               "in_packets": 0, "out_packets": 0,
                                               "in_bytes": 0, "out_bytes": 0,
                                               "in_max_gap_ms": 0, "out_max_gap_ms": 0,
@@ -137,7 +195,7 @@ def main():
                         if now - flow["last"] > 120:
                             del flows[key]
                             continue
-                        record = {"local_ip": key[0], "local_port": key[1],
+                        record = {"filters": flow["filters"], "local_ip": key[0], "local_port": key[1],
                                   "remote_ip": key[2], "remote_port": key[3]}
                         for direction in ("in", "out"):
                             for metric in ("packets", "bytes", "max_gap_ms"):

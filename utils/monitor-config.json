@@ -1,0 +1,17 @@
+{
+  "services": [
+    {"name": "Apex Legends", "processes": ["r5apex*"]},
+    {"name": "Discord", "processes": ["Discord"]}
+  ],
+  "probe_targets": ["1.1.1.1", "8.8.8.8"],
+  "udp_filters": [
+    {"name": "Discord Finland", "network": "35.217.0.0/16", "ports": ["50000-50100"]}
+  ],
+  "windows_event_provider_pattern": "Display|nvlddmkm|amdwddmg|Tcpip|NDIS|WLAN|Kernel-PnP|DNS Client",
+  "windows_event_message_pattern": "r5apex|winws|Apex Legends|WinDivert|Amnezia|Discord",
+  "strategy_files": ["message.bat", "message-lobby-test.bat"],
+  "packet_trace": {
+    "networks": ["54.115.0.0/16", "18.88.0.0/18"],
+    "processes": ["r5apex*"]
+  }
+}
